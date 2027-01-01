@@ -260,6 +260,28 @@ typedef struct SerializedSnapshotData
 } SerializedSnapshotData;
 
 /*
+ * Snapshots pinned with BbfPinSnapshot(): GetTransactionSnapshot() returns the
+ * one on top of the stack, instead of taking a new one, until it is unpinned.
+ * Babelfish uses this to run a statement with the snapshot that a SELECT ...
+ * FOR UPDATE of the rows the statement changes ran with: the locks were taken
+ * at the versions of the rows that this snapshot sees, so the statement finds
+ * the rows it is going to change at the version that it locked, and no other.
+ *
+ * It is a stack because the function of a trigger, or a function called in the
+ * statement, can run such a statement too. An entry without a snapshot hides
+ * the ones below it: triggers, those of foreign keys above all, have to see
+ * what was committed since the statement began.
+ */
+typedef struct BbfPin
+{
+	Snapshot	snap;			/* NULL: hides the entries below */
+	ResourceOwner owner;		/* of the registration of snap */
+	struct BbfPin *prev;
+} BbfPin;
+
+static BbfPin *BbfPins = NULL;
+
+/*
  * GetTransactionSnapshot
  *		Get the appropriate snapshot for a new query in a transaction.
  *
@@ -271,6 +293,34 @@ typedef struct SerializedSnapshotData
 Snapshot
 GetTransactionSnapshot(void)
 {
+	if (BbfPins != NULL && BbfPins->snap != NULL)
+	{
+		/*
+		 * Hand out the static copy that GetSnapshotData fills, as for any
+		 * other caller, and not the registered one: PushActiveSnapshot shares
+		 * a registered snapshot, and UpdateActiveSnapshotCommandId, which
+		 * asserts that nobody else holds the snapshot, would then change the
+		 * command id of the pinned one under the feet of the next step.
+		 */
+		Snapshot	pin = BbfPins->snap;
+		TransactionId *xip = CurrentSnapshotData.xip;
+		TransactionId *subxip = CurrentSnapshotData.subxip;
+
+		CurrentSnapshotData = *pin;
+		CurrentSnapshotData.xip = xip;
+		CurrentSnapshotData.subxip = subxip;
+		if (pin->xcnt > 0)
+			memcpy(xip, pin->xip, pin->xcnt * sizeof(TransactionId));
+		if (pin->subxcnt > 0)
+			memcpy(subxip, pin->subxip, pin->subxcnt * sizeof(TransactionId));
+		CurrentSnapshotData.copied = false;
+		CurrentSnapshotData.regd_count = 0;
+		CurrentSnapshotData.active_count = 0;
+		CurrentSnapshotData.curcid = GetCurrentCommandId(false);
+		CurrentSnapshot = &CurrentSnapshotData;
+		return CurrentSnapshot;
+	}
+
 	/*
 	 * Return historic snapshot if doing logical decoding.
 	 *
@@ -343,6 +393,96 @@ GetTransactionSnapshot(void)
 	CurrentSnapshot = GetSnapshotData(&CurrentSnapshotData);
 
 	return CurrentSnapshot;
+}
+
+/*
+ * BbfPinLevel
+ *		The number of entries on the stack of pinned snapshots, for
+ *		BbfUnpinSnapshot().
+ */
+int
+BbfPinLevel(void)
+{
+	int			level = 0;
+
+	for (BbfPin *pin = BbfPins; pin != NULL; pin = pin->prev)
+		level++;
+	return level;
+}
+
+/*
+ * BbfSuspendPinnedSnapshot
+ *		GetTransactionSnapshot() takes new snapshots again, until
+ *		BbfUnpinSnapshot() goes back to the level before this call.
+ */
+void
+BbfSuspendPinnedSnapshot(void)
+{
+	BbfPin	   *pin = MemoryContextAlloc(TopMemoryContext, sizeof(BbfPin));
+
+	pin->snap = NULL;
+	pin->owner = CurrentResourceOwner;
+	pin->prev = BbfPins;
+	BbfPins = pin;
+}
+
+/*
+ * BbfPinSnapshot
+ *		Take a new snapshot, and make the following calls of
+ *		GetTransactionSnapshot() return that one until BbfUnpinSnapshot().
+ */
+void
+BbfPinSnapshot(void)
+{
+	BbfSuspendPinnedSnapshot();
+	BbfPins->snap = RegisterSnapshot(GetTransactionSnapshot());
+}
+
+/*
+ * BbfUnpinSnapshot
+ *		Release what was pinned or suspended above the given level.
+ */
+void
+BbfUnpinSnapshot(int level)
+{
+	int			n = BbfPinLevel();
+
+	for (; n > level; n--)
+	{
+		BbfPin	   *pin = BbfPins;
+
+		BbfPins = pin->prev;
+		if (pin->snap != NULL)
+			UnregisterSnapshotFromOwner(pin->snap, pin->owner);
+		pfree(pin);
+	}
+}
+
+/*
+ * Drop the entries whose resource owner has released the snapshot: those
+ * registered with the given owner or one below it, or all of them (NULL).
+ * One that belongs to an outer level is still held there, and is unpinned
+ * there.
+ */
+static void
+BbfForgetPins(ResourceOwner owner)
+{
+	while (BbfPins != NULL)
+	{
+		BbfPin	   *pin = BbfPins;
+
+		if (owner != NULL)
+		{
+			ResourceOwner o = pin->owner;
+
+			while (o != NULL && o != owner)
+				o = ResourceOwnerGetParent(o);
+			if (o == NULL)
+				break;
+		}
+		BbfPins = pin->prev;
+		pfree(pin);
+	}
 }
 
 /*
@@ -980,6 +1120,9 @@ AtSubCommit_Snapshot(int level)
 void
 AtSubAbort_Snapshot(int level)
 {
+	/* the resource owner of this subtransaction has released its snapshots */
+	BbfForgetPins(CurTransactionResourceOwner);
+
 	/* Forget the active snapshots set by this subtransaction */
 	while (ActiveSnapshot && ActiveSnapshot->as_level >= level)
 	{
@@ -1014,6 +1157,8 @@ AtSubAbort_Snapshot(int level)
 void
 AtEOXact_Snapshot(bool isCommit, bool resetXmin)
 {
+	BbfForgetPins(NULL);
+
 	/*
 	 * In transaction-snapshot mode we must release our privately-managed
 	 * reference to the transaction snapshot.  We must remove it from

@@ -2461,6 +2461,7 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 	PgStat_FunctionCallUsage fcusage;
 	Datum		result;
 	MemoryContext oldContext;
+	int			pin_level = BbfPinLevel();
 
 	/*
 	 * Protect against code paths that may fail to initialize transition table
@@ -2508,6 +2509,13 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 
 	pgstat_init_function_usage(fcinfo, &fcusage);
 
+	/*
+	 * A trigger does not run with the snapshot pinned for the statement: the
+	 * check of a foreign key has to see the rows committed since.
+	 */
+	if (pin_level > 0)
+		BbfSuspendPinnedSnapshot();
+
 	MyTriggerDepth++;
 	PG_TRY();
 	{
@@ -2518,6 +2526,7 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 	{
 		MyTriggerDepth--;
 		triggerInvocationSequence = list_delete_last(triggerInvocationSequence);
+		BbfUnpinSnapshot(pin_level);
 	}
 	PG_END_TRY();
 
