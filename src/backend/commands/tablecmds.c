@@ -15790,7 +15790,27 @@ ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, char *cmd,
 	 * parse_analyze_*() or the rewriter, but instead we need to pass them
 	 * through parse_utilcmd.c to make them ready for execution.
 	 */
-	raw_parsetree_list = raw_parser(cmd, RAW_PARSE_DEFAULT);
+	{
+		/*
+		 * The text comes from pg_get_indexdef and its kin, so it is always
+		 * PostgreSQL syntax (a unique index of Babelfish has NULLS NOT
+		 * DISTINCT, which the T-SQL grammar does not have).
+		 */
+		int			saved_dialect = sql_dialect;
+
+		sql_dialect = SQL_DIALECT_PG;
+		PG_TRY();
+		{
+			raw_parsetree_list = raw_parser(cmd, RAW_PARSE_DEFAULT);
+		}
+		PG_CATCH();
+		{
+			sql_dialect = saved_dialect;
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		sql_dialect = saved_dialect;
+	}
 	querytree_list = NIL;
 	foreach(list_item, raw_parsetree_list)
 	{
