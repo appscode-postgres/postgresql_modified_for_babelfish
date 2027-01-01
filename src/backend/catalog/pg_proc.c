@@ -470,6 +470,8 @@ ProcedureCreate(const char *procedureName,
 													  parameterNames);
 			if (olddesc == NULL && newdesc == NULL)
 				 /* ok, both are runtime-defined RECORDs */ ;
+			else if (sql_dialect == SQL_DIALECT_TSQL)
+				 /* ALTER FUNCTION of T-SQL may change the columns of a table-valued function */ ;
 			else if (olddesc == NULL || newdesc == NULL ||
 					 !equalRowTypes(olddesc, newdesc))
 				ereport(ERROR,
