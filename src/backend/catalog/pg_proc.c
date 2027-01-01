@@ -32,6 +32,7 @@
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_coerce.h"
+#include "parser/parser.h"
 #include "pgstat.h"
 #include "rewrite/rewriteHandler.h"
 #include "tcop/pquery.h"
@@ -489,7 +490,12 @@ ProcedureCreate(const char *procedureName,
 		proargnames = SysCacheGetAttr(PROCNAMEARGSNSP, oldtup,
 									  Anum_pg_proc_proargnames,
 									  &isnull);
-		if (!isnull)
+
+		/*
+		 * ALTER PROCEDURE and ALTER FUNCTION of T-SQL replace the whole
+		 * definition: the parameters may be renamed and lose their defaults.
+		 */
+		if (!isnull && sql_dialect != SQL_DIALECT_TSQL)
 		{
 			Datum		proargmodes;
 			char	  **old_arg_names;
@@ -535,7 +541,7 @@ ProcedureCreate(const char *procedureName,
 		 * polymorphic, and in such cases a change of default type might alter
 		 * the resolved output type of existing calls.)
 		 */
-		if (oldproc->pronargdefaults != 0)
+		if (oldproc->pronargdefaults != 0 && sql_dialect != SQL_DIALECT_TSQL)
 		{
 			Datum		proargdefaults;
 			List	   *oldDefaults;
