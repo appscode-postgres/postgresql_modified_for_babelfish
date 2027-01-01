@@ -4085,7 +4085,22 @@ fireISTriggers(ModifyTableState *node)
 			ret = ExecISDeleteTriggers(node->ps.state, resultRelInfo, node->mt_transition_capture);
 			break;
 		case CMD_MERGE:
-			elog(ERROR, "Merge is unsupported in TSQL");
+
+			/*
+			 * T-SQL INSTEAD OF triggers are statement level triggers that see
+			 * the rows of one event.  A MERGE has up to three events in one
+			 * scan, which this cannot express, so a MERGE into a relation
+			 * that has INSTEAD OF triggers is refused.  Any other MERGE has
+			 * nothing to fire here.
+			 */
+			if (resultRelInfo->ri_TrigDesc &&
+				(resultRelInfo->ri_TrigDesc->trig_insert_instead_statement ||
+				 resultRelInfo->ri_TrigDesc->trig_update_instead_statement ||
+				 resultRelInfo->ri_TrigDesc->trig_delete_instead_statement))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("MERGE into a relation that has INSTEAD OF triggers is not supported")));
+			ret = IOT_NOT_REQUIRED;
 			break;
 		default:
 			elog(ERROR, "unknown operation");
