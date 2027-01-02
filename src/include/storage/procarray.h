@@ -26,6 +26,10 @@ extern void ProcArrayAdd(PGPROC *proc);
 extern void ProcArrayRemove(PGPROC *proc, TransactionId latestXid);
 
 extern void ProcArrayEndTransaction(PGPROC *proc, TransactionId latestXid);
+
+/* so that an extension can see that the function is there */
+#define HAVE_PROC_ARRAY_HOLD_XMIN 1
+extern void ProcArrayHoldXmin(TransactionId xmin);
 extern void ProcArrayClearTransaction(PGPROC *proc);
 
 extern void ProcArrayInitRecovery(TransactionId initializedUptoXID);

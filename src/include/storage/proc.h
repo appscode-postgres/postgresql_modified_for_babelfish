@@ -194,6 +194,9 @@ struct PGPROC
 								 * vacuum must not remove tuples deleted by
 								 * xid >= xmin ! */
 
+	TransactionId heldXmin;		/* like xmin, but also between transactions:
+								 * see ProcArrayHoldXmin() */
+
 	int			pid;			/* Backend's process ID; 0 if prepared xact */
 
 	int			pgxactoff;		/* offset into various ProcGlobal->arrays with

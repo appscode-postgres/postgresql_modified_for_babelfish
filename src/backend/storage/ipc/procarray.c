@@ -1779,6 +1779,8 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 			h->temp_oldest_nonremovable = MyProc->xid;
 		else
 			h->temp_oldest_nonremovable = initial;
+		h->temp_oldest_nonremovable =
+			TransactionIdOlder(h->temp_oldest_nonremovable, MyProc->heldXmin);
 	}
 
 	/*
@@ -1796,6 +1798,7 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 		int8		statusFlags = ProcGlobal->statusFlags[index];
 		TransactionId xid;
 		TransactionId xmin;
+		TransactionId held;
 
 		/* Fetch xid just once - see GetNewTransactionId */
 		xid = UINT32_ACCESS_ONCE(other_xids[index]);
@@ -1809,6 +1812,8 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 		 * some not-yet-set Xmin.
 		 */
 		xmin = TransactionIdOlder(xmin, xid);
+		held = UINT32_ACCESS_ONCE(proc->heldXmin);
+		xmin = TransactionIdOlder(xmin, held);
 
 		/* if neither is set, this proc doesn't influence the horizon */
 		if (!TransactionIdIsValid(xmin))
@@ -1829,7 +1834,12 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 		 * decoding (which manages xmin separately, check below).
 		 */
 		if (statusFlags & (PROC_IN_VACUUM | PROC_IN_LOGICAL_DECODING))
-			continue;
+		{
+			/* what the session holds still counts */
+			if (!TransactionIdIsValid(held))
+				continue;
+			xmin = held;
+		}
 
 		/* shared tables need to take backends in all databases into account */
 		h->shared_oldest_nonremovable =
@@ -2473,6 +2483,13 @@ GetSnapshotData(Snapshot snapshot)
 			GlobalVisTempRels.definitely_needed = latest_completed;
 			FullTransactionIdAdvance(&GlobalVisTempRels.definitely_needed);
 		}
+		if (TransactionIdIsValid(MyProc->heldXmin))
+		{
+			FullTransactionId held = FullXidRelativeTo(latest_completed, MyProc->heldXmin);
+
+			if (FullTransactionIdPrecedes(held, GlobalVisTempRels.definitely_needed))
+				GlobalVisTempRels.definitely_needed = held;
+		}
 
 		/*
 		 * Check if we know that we can initialize or increase the lower
@@ -2597,6 +2614,31 @@ ProcArrayInstallImportedXmin(TransactionId xmin,
 	LWLockRelease(ProcArrayLock);
 
 	return result;
+}
+
+/*
+ * ProcArrayHoldXmin -- keep row versions beyond the end of the transaction
+ *
+ * VACUUM and pruning leave what was deleted by an xid >= xmin, as for a
+ * snapshot, but until the next call and not only until the transaction ends.
+ * This is for the chain from a row version to its successors: an extension
+ * with cursors that stay open over transactions follows it to find a row again.
+ * No snapshot can be made from it.
+ *
+ * InvalidTransactionId ends it.  Otherwise xmin must still be protected, by a
+ * snapshot of this transaction or by an earlier call.
+ */
+void
+ProcArrayHoldXmin(TransactionId xmin)
+{
+	Assert(!TransactionIdIsValid(xmin) ||
+		   (TransactionIdIsValid(MyProc->xmin) &&
+			TransactionIdPrecedesOrEquals(MyProc->xmin, xmin)) ||
+		   (TransactionIdIsValid(MyProc->heldXmin) &&
+			TransactionIdPrecedesOrEquals(MyProc->heldXmin, xmin)));
+
+	/* fetching and storing a TransactionId is atomic, as for xmin */
+	MyProc->heldXmin = xmin;
 }
 
 /*
